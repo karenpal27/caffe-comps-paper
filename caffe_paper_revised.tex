@@ -1,0 +1,873 @@
+\documentclass[10pt,twocolumn]{article}
+
+% use the oxycomps style file
+\usepackage{oxycomps}
+% packages this paper uses directly (safe to load even if oxycomps already does)
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{listings}
+\usepackage{url}
+\setlength{\emergencystretch}{1em}
+
+% read references.bib for the bibtex data
+\bibliography{references}
+
+\title{Caffe: A Trust-Centered Hyperlocal Coffee Shop \\ Recommendation System for Los Angeles}
+
+\author{Karen Palacios Echeverria}
+\affiliation{Occidental College}
+\email{palaciosecheverria@oxy.edu}
+
+\begin{document}
+\raggedbottom
+
+\maketitle
+
+\begin{abstract}
+This project designed, implemented, and evaluated Caffe, a personalized mobile
+application that recommends independent coffee shops in four neighborhoods near
+Occidental College: Eagle Rock, Highland Park, Glassell Park, and Pasadena.
+Existing platforms such as Yelp and Google Maps recommend venues based on
+proximity and aggregate ratings, but they do not account for drink-level
+preferences, neighborhood context, or the atmosphere a user needs on a given
+visit. The central research question is: \textit{how do different
+recommendation approaches shape user trust?} Three algorithms were compared: a
+Hybrid of content-based and collaborative filtering; CosRA, a graph-based
+method that spreads credit through the user--shop network \cite{chen2017}; and
+TECoSRA, which adds a trust term drawn from each user's most similar users
+\cite{chen2025}. Evaluation combined an offline simulation with 200 synthetic
+users and an in-person study with 18 participants, measured through NDCG@10,
+stated algorithm preference, coded think-aloud feedback, and the System
+Usability Scale (SUS) \cite{brooke1996}. Offline, TECoSRA ranked best for
+brand-new users (NDCG@10 of 0.309, against 0.214 for the Hybrid and 0.117 for
+CosRA). In the user study the result reversed: most participants preferred the
+Hybrid, the lowest offline scorer, because its explanations reflected their own
+preferences. The main conclusion is that, in a small hyperlocal setting,
+offline accuracy did not predict which recommendations people trusted;
+specific, checkable explanations did.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction and Problem Context}
+\label{sec:intro}
+
+\subsection{Problem and Motivation}
+
+Coffee shops have become central to the daily routines of urban residents in
+Los Angeles. They function as spaces for focused work, casual meetings, and a
+reprieve from dense city environments. Despite how frequently people rely on
+them, the tools available for finding the right one remain limited. Platforms
+like Yelp and Google Maps surface venues based on proximity and star ratings,
+but they cannot address the specific question a user actually faces: which shop
+should I go to today, given that I want a quiet place to work, something iced
+and not too sweet, and I am on a tight budget?
+
+In a pre-study survey for this project, 19 of 20 respondents named friends as a source of coffee
+recommendations, far more than any online platform. People trust recommendations from
+people they know, and a recommender that wants to be used has to earn some of
+that trust. This matters beyond coffee. If users do not trust a recommendation
+they will not use it, now matter how accurate it is. Apps that rank mostly by
+rating and popularity also push everyone toward the same few venues, which
+works against small independent businesses. And as regulators and the public
+ask more of automated systems, understanding what makes a recommendation
+trustworthy has practical stakes.
+
+Caffe targets this problem in a narrow setting: one domain (coffee and drinks)
+and one geography, four neighborhoods in northeast Los Angeles
+with dense independent coffee cultures, namely Eagle Rock, Highland Park,
+Glassell Park, and Pasadena. Limiting scope this way kept the item catalog small
+enough to collect and check by hand, while extending the system beyond the Oxy
+campus studied in the prior mini-project (Section~\ref{sec:miniproject}).
+
+\subsection{Research Questions and Goals}
+
+The project had three goals. The first was to implement three recommendation
+algorithms (a Hybrid, CosRA, and TECoSRA) and evaluate them with simulated users
+and with real participants. The second was to study how algorithm performance and explanation
+design affect user trust. The third was to produce a working mobile application grounded
+in the user research conducted during the mini-project.
+
+The central research question is: \textit{how do different recommendation
+approaches shape user trust?} It breaks into three sub-questions:
+\begin{enumerate}
+\item Does a trust signal from similar users (TECoSRA) improve ranking quality,
+especially for new users who have no history yet?
+\item Do accuracy gains measured offline match what real users prefer and trust?
+\item How do users weigh the quality of a ranking against the quality of its
+explanation?
+\end{enumerate}
+
+\subsection{Scope and Difficulty}
+
+The project spans several areas of computer science. It required building a
+full-stack application (a React Native mobile client, an Express API, and a
+PostgreSQL database); collecting and cleaning a catalog of real venues;
+implementing two published graph algorithms directly from their equations,
+including resolving ambiguities in the source paper; building a simulation and
+evaluation harness with synthetic users; and running an IRB-approved user
+study. The algorithmic core is comparable to an upper-level elective in
+machine learning or information retrieval, and the study design draws on
+human-computer interaction.
+
+Recommendation systems are also, by design, persuasive technologies: they
+curate what users see and therefore shape what users choose \cite{fogg2002}.
+This persuasive function raises design obligations that extend beyond accuracy,
+including whose preferences the system serves, which venues it surfaces or
+suppresses, and how it communicates its reasoning to users
+\cite{CostanzaChock2020}. These questions shaped both the algorithm design and
+the ethical framework described in Section~\ref{sec:ethics}.
+
+% =====================================================================
+\section{Technical Background}
+\label{sec:background}
+
+\subsection{What Is a Recommendation System?}
+
+A recommendation system is software that automatically predicts or ranks items
+a specific user is likely to prefer, based on data about that user and about
+similar users or items \cite{shani2011}. Familiar examples include Netflix
+suggesting films, Spotify building playlists, and Amazon surfacing products. The
+core technical challenge is connecting a user's \textit{past} interactions to
+items they have not yet encountered. A closely related problem is \textit{cold
+start}: a new user has no past interactions, so any method that depends on
+history has nothing to work with.
+
+\subsection{Recommendation Algorithm Families}
+\label{sec:families}
+
+\textbf{Content-based filtering} builds a profile of a user's tastes from stated
+preferences and behavioral signals, then matches it against item attribute
+vectors \cite{pazzani2007}. It requires no other users' data and works well at
+onboarding, but it cannot recommend items outside the attributes the user has
+already expressed preferences for, so it cannot help users discover new kinds
+of places.
+
+\textbf{Collaborative filtering} recommends based on the behavior of similar
+users \cite{sarwar2001,koren2009}. Item-based collaborative filtering
+identifies items similar to those a user has engaged with by measuring
+co-occurrence across the user base: two shops are similar if many of the same
+users visited both. It captures preferences that content features cannot
+surface but requires interaction data, making it unreliable during cold start.
+
+\textbf{Hybrid} approaches blend content-based and collaborative signals
+through a weight $\alpha$ \cite{burke2002}. Caffe's Hybrid sets
+$\alpha = n/(n+10)$, where $n$ is the user's number of interactions. A
+brand-new user ($n=0$) is ranked entirely on content, and the collaborative
+signal takes over smoothly as history grows: at $n=10$ the two are weighted
+equally.
+
+\textbf{Graph-based diffusion} methods represent users and items as a
+\textit{bipartite graph}: a graph with two kinds of nodes, users and shops,
+where an edge connects a user to each shop they engaged with. A user's score
+for an unseen shop is computed by ``spreading'' credit from the shops they
+already engaged with, across shared users, to other shops. CosRA
+\cite{chen2017} defines the similarity between two items $\alpha$ and $\beta$ as
+\begin{equation}
+S_{\alpha\beta} = \frac{1}{\sqrt{k_\alpha k_\beta}} \sum_i \frac{a_{i\alpha} a_{i\beta}}{k_i},
+\label{eq:cosra}
+\end{equation}
+where $a_{i\alpha}=1$ if user $i$ selected item $\alpha$ and 0 otherwise,
+$k_\alpha$ is the number of users who selected $\alpha$ (its \textit{degree}),
+and $k_i$ is the number of items user $i$ selected. The $\sqrt{k_\alpha
+k_\beta}$ term, taken from cosine similarity, keeps very popular shops from
+looking similar to everything. The $1/k_i$ term, taken from resource
+allocation, gives less weight to users who engage with many shops, since their
+visits say less about any one pair. User $i$'s score for item $\alpha$ is
+$f'_{i\alpha} = \sum_{\beta} S_{\alpha\beta}\, a_{i\beta}$, the total
+similarity between $\alpha$ and the items the user already selected. CosRA has
+no parameters to tune.
+
+\textbf{TECoSRA} \cite{chen2025} adds a trust term on top of CosRA. If $T_i$ is
+the set of users that user $i$ trusts, the final score is
+\begin{equation}
+f_{i\alpha} = f'_{i\alpha} + \frac{\lambda}{|T_i|} \sum_{j \in T_i} f'_{j\alpha}.
+\label{eq:tecosra}
+\end{equation}
+The second term is the average CosRA score of the trusted users, weighted by
+$\lambda \geq 0$. At $\lambda = 0$ TECoSRA is exactly CosRA, which makes CosRA a
+built-in control: comparing the two isolates the effect of the trust term. For
+a user with no history, $f'_{i\alpha}$ is zero for every item, so the ranking
+comes entirely from the users they trust. This is why TECoSRA is suited to cold
+start.
+
+\subsection{Implicit Feedback}
+
+Most recommendation research uses explicit ratings as its primary signal, but
+users rate items inconsistently in practice. Implicit feedback, such as visits,
+saves, and review submissions, is a richer and more naturally occurring signal
+\cite{hu2008}. In Caffe, taps, saves, and reviews count as positive
+interactions, treated as binary (a user either engaged with a shop or did not),
+following the preprocessing used in the CosRA and TECoSRA papers.
+
+\subsection{Two Meanings of Trust}
+
+Trust in automated systems has been studied extensively in human-robot
+interaction (HRI). Hancock et al. \cite{hancock2011} identify three predictors
+of trust across 29 HRI studies: \textit{performance} (does the system do what
+it is supposed to do?), \textit{attribute} (does it appear trustworthy?), and
+\textit{environment} (does the context support or undermine trust?). These
+factors apply directly to recommenders: a system that is accurate but opaque
+fails on the attribute dimension, while a transparent but poorly calibrated
+system fails on performance. Users must also be able to understand and
+calibrate their reliance on a system's outputs
+\cite{Cummings2017,RoffEkelhof2021,Ekelhof2019}.
+
+In the recommender literature, ``trust'' has a second, narrower meaning: trust
+\textit{between users}, used as an input to ranking. TECoSRA was designed for
+platforms with explicit trust links, such as ``follow'' relationships. Caffe has
+no friends feature, so this project derives trust from behavioral similarity
+instead (Section~\ref{sec:algorithms}). This paper uses ``user trust'' for the
+first meaning and ``derived trust'' for the second.
+
+% =====================================================================
+\section{Prior Work}
+\label{sec:prior}
+
+The work informing this project falls into four groups: existing products,
+recommendation algorithms, studies of trust and explanation, and the fairness
+of systems that recommend physical places. The section ends with the
+mini-project that this work builds on.
+
+\subsection{Existing Products}
+
+Yelp and Google Maps rank venues mainly by distance, star rating, and review
+volume. They answer ``what is good nearby?'' but not ``what fits what I need
+today?'', and their filters (``open now,'' ``price'') cannot express needs like
+a quiet table or reliable wifi. Beli, a social app where users rank places they
+have been and see friends' rankings, addresses trust differently: it puts
+friends' opinions first. The survey result that people trust friends over
+platforms, and the study request for friends' reviews (Section~\ref{sec:results}),
+both suggest that the social approach is closer to how people actually choose.
+Caffe sits between the two: personalized like a recommender, but explaining
+every pick.
+
+\subsection{Algorithms: From Classical Baselines to Trust-Aware Systems}
+
+Sarwar et al. \cite{sarwar2001} formalized item-based collaborative filtering,
+and Koren et al. \cite{koren2009} introduced the matrix factorization models
+that remain standard in production recommenders. Hu et al. \cite{hu2008}
+extended this to implicit feedback, enabling systems to learn from behavioral
+signals rather than explicit ratings. Burke \cite{burke2002} established the
+empirical basis for hybrid approaches, showing that blending content and
+collaborative signals consistently outperforms either in isolation. Caffe's
+Hybrid follows this tradition directly.
+
+More recent work has pushed toward neural, graph-based, and trust-aware
+architectures. He et al. \cite{he2017} introduced Neural Collaborative
+Filtering, replacing the linear inner product in matrix factorization with
+multi-layer perceptrons. Chen et al. \cite{chen2017} proposed CosRA, a
+parameter-free similarity index that combines the cosine and
+resource-allocation indices and outperforms both on sparse data. Stefanopoulos
+et al. \cite{stefanopoulos2024} and Chen et al. \cite{chen2025} decompose
+recommendation data into trust graphs, item similarity, and rating information,
+showing that trust-aware signals are more robust to manipulation than
+rating-based signals alone; TECoSRA \cite{chen2025} builds its trust term
+directly on CosRA. Together, these papers show the field moving from
+optimizing accuracy on clean datasets toward systems that work in messy,
+socially embedded settings, which is the setting Caffe operates in.
+
+These papers also shaped what Caffe did \textit{not} use. Beel et al.
+\cite{beel2016}, in a meta-analysis of over 200 evaluations, show how algorithm
+rankings change under sparse data and small catalogs. Matrix factorization and
+neural models need far more interaction data than a 115-shop catalog with a
+small user base can supply, and would mostly fit noise. Diffusion methods like
+CosRA work at this scale, which is why they were chosen.
+
+\subsection{User Trust, Explanation, and the Limits of Accuracy}
+
+A second strand challenges the assumption that accuracy is the right thing to
+optimize. McNee et al. \cite{mcnee2006} argue that accuracy metrics have
+misled recommender research by ignoring what users want from a system,
+including discovery, diversity, and intelligibility. Knijnenburg et al.
+\cite{knijnenburg2012} provide empirical support: in a controlled study,
+transparency in how recommendations were generated increased user trust
+independently of accuracy. Tintarev and Masthoff \cite{tintarev2007} map the
+design space of explanation, identifying seven goals (transparency,
+scrutability, trust, effectiveness, persuasiveness, efficiency, and
+satisfaction) and showing that different explanation designs serve different
+goals. These papers are the reason Caffe attaches an explanation to every
+recommendation, and the reason the user study asked about rankings and
+explanations separately.
+
+The timing of trust matters as well. Yeomans et al. \cite{yeomans2019} find
+that people trust algorithmic recommendations less than human ones at first,
+but that the gap closes quickly when early recommendations are accurate. Lam
+et al. \cite{lam2006} find that the first few interactions under cold start
+have outsized effects on long-term trust. Together, these papers motivated this
+project's focus on cold-start performance. The ResQue framework of Pu et al.
+\cite{pu2011} turns these ideas into measurable constructs (perceived quality,
+interface adequacy, behavioral intentions, and satisfaction); a longitudinal
+ResQue study remains future work for Caffe.
+
+\subsection{Hyperlocal Contexts and Fairness}
+
+Recommending physical places raises its own problems. Ye et al. \cite{ye2011}
+established that the effect of geographic distance on visits follows a power
+law, and Liu et al. \cite{liu2014} extended this to neighborhood-level spatial
+patterns; Caffe's distance gate reflects this. Work in the restaurant domain,
+the closest to Caffe, by Bagué-Masanés et al. \cite{bague2025}, Gregoriades et
+al. \cite{gregoriades2026}, and Chung and Ko \cite{chung2025}, shows that
+recommending physical spaces requires capturing subjective attributes like
+atmosphere and venue personality that traditional collaborative filtering
+cannot represent. This is why Caffe's catalog records experiential attributes
+such as noise and vibe, and why its onboarding asks about them. Harper and
+Konstan \cite{harper2015} provide grounding for building and documenting
+domain-specific evaluation datasets.
+
+The fairness literature shows the stakes of getting these systems wrong.
+Obermeyer et al. \cite{Obermeyer2019} show how algorithmic systems can produce
+racially disparate outcomes from data that contains no explicitly racial input.
+Burke \cite{burke2017} frames fairness as multisided: it must hold for users,
+for item providers (here, shops), and for the platform. Ekstrand et al.
+\cite{ekstrand2018} document the popularity bias that collaborative filtering
+introduces, which penalizes less-reviewed venues. Costanza-Chock
+\cite{CostanzaChock2020} situates these dynamics within a design justice
+framework, in which systems built without affected communities tend to
+reproduce existing inequities. Section~\ref{sec:ethics} applies these ideas to
+Caffe.
+
+\subsection{Prior Work by the Author: The Caffe Mini-Project}
+\label{sec:miniproject}
+
+This project builds directly on a mini-project completed at Occidental College
+over a four-week sprint. It produced a 12-participant survey on coffee
+discovery behavior, 11 user interviews conducted against a high-fidelity Figma
+prototype, and a Product Requirements Document (PRD) encoding the resulting
+feature priorities. No algorithms were implemented in the mini-project; all
+algorithm, data, and evaluation work described in this paper is new.
+
+The mini-project followed a user-centered design process: survey, prototype,
+interview, and iterate. Interviews lasted about 20--30 minutes and were
+analyzed thematically; a concern was considered validated when raised
+independently by at least two participants.
+
+\textbf{Survey findings.} No participant reported using Yelp or Google Maps
+for hyperlocal coffee recommendations; word of mouth and social media were the
+dominant discovery channels. Proximity was the top decision factor, followed
+by parking availability. Most critically, participants indicated that a single
+bad recommendation significantly damages trust in an app or source. This
+finding motivated the trust-centered design of this project and its focus on
+cold start.
+
+\textbf{Interview findings.} Usability issues included confusion between
+individual drink ratings and the aggregate review count and an invisible submit
+button on the preference screen. Feature requests included a cafe
+specialization summary, wifi and charging availability, parking information, a
+tea section, and separate vibe and purpose tags. Participants did not want a
+social feed, follower counts, or stories. UI reception was positive across all
+11 participants, which meant the interface was a stable basis for studying
+algorithm behavior rather than a confound that needed redesigning.
+
+% =====================================================================
+\section{Methods}
+\label{sec:methods}
+
+\subsection{Overview}
+
+The methodology followed the evaluation hierarchy of Shani and Gunawardana
+\cite{shani2011}: an offline comparison as a low-cost first filter, followed by
+an in-person user study as the measure of real-world trust. The same three
+algorithms, implemented in TypeScript, were used in both. The app itself is a
+React Native (Expo) client talking to a Node.js/Express API backed by
+PostgreSQL; its architecture is described in Appendix~\ref{app:code}.
+
+\subsection{Shop Catalog}
+
+Shops were collected offline from the Google Places API, merged with Yelp
+business attributes and review text, and filtered by hand. Of the candidates,
+73 were removed (chains, closed shops, non-coffee businesses, and shops outside
+the four neighborhoods), and 132 were kept. The 115 shops with enough data form
+the catalog used by both the app and the simulation: 65 core coffee shops and
+50 cafes or bakeries that also serve coffee.
+% CHECK: confirm the "50 fallback" shops are best described as cafes/bakeries that also serve coffee.
+Price, rating, wifi, outdoor seating, parking, and hours come from Google or
+Yelp structured attributes. Seating, noise, vibe, and drink tags were inferred
+from Yelp review text and menus, then checked by hand for Eagle Rock and
+Highland Park.
+
+One rule governed the catalog: \textit{unknown is empty, never guessed}. The
+absence of the word ``wifi'' in a handful of reviews is not evidence that a shop
+has no wifi, so such a field is left empty rather than set to ``no.'' Every
+attribute records its source. The app never calls Google at runtime.
+
+\subsection{Synthetic Users for the Offline Study}
+
+Caffe had no real interaction history to evaluate on, so the offline study
+used 200 synthetic users. Two public datasets were considered and rejected:
+the Yelp Open Dataset does not cover Los Angeles, and Gowalla (a check-in
+dataset with a friendship graph) is not specific to coffee and does not match
+the catalog.
+
+Each synthetic user has three layers: onboarding answers (what they tell the
+app), a hidden taste profile (what they actually want), and behavior
+parameters. The hidden profile includes factors onboarding never asks about,
+such as parking, speed, and vibe, and the onboarding answers are a deliberately
+noisy report of it; for example, 15\% of users name their second-favorite
+drink. This prevents the evaluation from being circular: a recommender that
+reads onboarding answers cannot score perfectly by construction. Users span
+seven archetypes, including studiers, social visitors, quick-grab commuters,
+specialty enthusiasts, budget students, and tea and matcha drinkers.
+
+Each user's visits over eight simulated weeks were sampled from their hidden
+taste, and their \textit{relevant set} (the shops a perfect recommender would
+rank first) was their five highest-utility unvisited shops. The simulation was
+repeated with five random seeds. Because the users are invented, these results
+are a sensitivity analysis of the algorithms, not a measurement of real people.
+
+\subsection{Algorithm Implementation}
+\label{sec:algorithms}
+
+\textbf{Hybrid (Arm A).} Each shop's score combines four components, each
+scaled to $[0,1]$, multiplied by a distance gate $g$:
+\begin{equation}
+s = g \left[(1-\alpha)c + \alpha \ell + 0.25q + 0.15x\right].
+\label{eq:hybrid}
+\end{equation}
+Here $c$ is the content match between the shop's features and the user's
+onboarding answers, $\ell$ is the item-based collaborative similarity to shops
+the user has engaged with, $q$ is a Bayesian-smoothed rating, $x$ is context
+fit, and $\alpha = n/(n+10)$. The Bayesian rating pulls a shop's average toward
+the catalog mean in proportion to how few reviews it has, so a 5-star shop with
+two reviews does not outrank a 4.6-star shop with hundreds. The gate $g$ is 0
+beyond the user's maximum travel distance and decays smoothly (as a Gaussian)
+inside it. This is the app's production algorithm.
+
+\textbf{CosRA (Arm B)} implements Equation~\ref{eq:cosra} over the user--shop
+interaction graph. Shops that no one has engaged with receive no score and are
+ordered by distance.
+
+\textbf{TECoSRA (Arm C)} implements Equation~\ref{eq:tecosra} with
+$\lambda = 0.5$ in the app. Because Caffe has no social graph, each user's
+trusted set $T_i$ is the 10 users most similar to them. Similarity is half
+onboarding agreement (drink, purpose, price, wifi, noise, food, sweetness,
+transport, and parking) and half the Jaccard overlap of the shops they visited,
+$|A \cap B| / |A \cup B|$. The onboarding half is what gives a brand-new user
+trusted neighbors before they have visited anywhere. This is behavioral
+similarity, not social trust, and the paper treats it as such.
+
+The TECoSRA paper contains three ambiguities: an undefined symbol in its
+similarity equation, one symbol used for two different quantities, and an
+unbound index in its final equation. Each was resolved toward the original
+CosRA paper and documented in the code. The implementation was verified against
+hand-derived values with unit tests (135 tests across the project) rather than
+by reproducing the paper's published numbers, since those require datasets
+outside the coffee domain.
+
+\textbf{Explanations.} Every recommendation in every arm carries an
+explanation and a confidence level. Because the Hybrid's scores come from shop
+features, its explanations can name them (``quiet, has wifi, matches your
+drink''), and the app shows matching tags and a score breakdown. The graph arms
+can only explain where a ranking came from (``people who went where you've
+been also went here''). This difference turned out to matter.
+
+\subsection{User Study}
+
+\textbf{Pre-study survey.} Twenty people completed a survey on how they find
+coffee shops, which sources they trust, and which factors matter most.
+
+\textbf{Sessions.} Eighteen participants, mostly Occidental students, each
+completed one in-person session in October and November 2026. To avoid
+installation problems, every session ran on the researcher's phone through Expo
+Go. Participants completed onboarding, then viewed the three feeds (A, B, and
+C), thinking aloud about each recommendation and its explanation. They then
+said which feed they preferred and completed the SUS \cite{brooke1996}. Session
+notes were coded afterward for recurring themes; a theme was counted when a
+participant raised it without being prompted.
+% CHECK: feed order (fixed A, B, C or counterbalanced?) and typical session length.
+
+\textbf{Ethics review.} The protocol was reviewed and approved by Occidental's
+IRB. Participants gave informed consent and could stop at any time.
+
+\subsection{Changes from the Proposal}
+
+\begin{table}[t]
+\centering
+\caption{Planned vs.\ actual methods.}
+\label{tab:divergence}
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.5cm}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}p{2.8cm}@{}}
+\toprule
+\textbf{Item} & \textbf{Proposal} & \textbf{Actual} \\
+\midrule
+Algorithms & Content-based, CF, Hybrid & Hybrid, CosRA, TECoSRA \\
+\addlinespace
+Offline data & Yelp Open Dataset & 200 synthetic users, 5 seeds \\
+\addlinespace
+Offline metric & RMSE, Friedman test & NDCG@10 and secondary metrics \\
+\addlinespace
+Hybrid weight & Fixed, 0.3 or 0.7 & Smooth, $n/(n+10)$ \\
+\addlinespace
+Study length & 4 weeks, 3 sessions & One session each \\
+\addlinespace
+Participants & 15--20 LA residents & 18, mostly Oxy students \\
+\addlinespace
+Trust measure & ResQue at weeks 1, 2, 4 & Stated preference, coded themes, SUS \\
+\addlinespace
+Area & York Blvd, Highland Park, Silver Lake, Los Feliz & Eagle Rock, Highland Park, Glassell Park, Pasadena \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:divergence} summarizes how the project changed from the
+proposal. The set of algorithms changed because a pure content-based arm would have
+repeated the Hybrid's cold-start behavior (the Hybrid is pure content at
+$n=0$), while the CosRA and TECoSRA pair tests the effect of trust directly,
+with CosRA as a built-in control. The Yelp Open Dataset was dropped because it
+does not cover Los Angeles. The longitudinal study was shortened to single
+sessions because building the catalog and the three algorithms took most of the
+semester.
+% CHECK: confirm these reasons match your own account of the changes.
+
+% =====================================================================
+\section{Evaluation Metrics}
+\label{sec:metrics}
+
+\subsection{Offline Metrics}
+
+The headline metric is \textbf{NDCG@10} (Normalized Discounted Cumulative Gain
+over the top 10 results). For a ranked list, the discounted cumulative gain is
+\begin{equation}
+\mathrm{DCG@10} = \sum_{r=1}^{10} \frac{\mathit{rel}_r}{\log_2(r+1)},
+\end{equation}
+where $\mathit{rel}_r$ is 1 if the shop at rank $r$ is in the user's relevant
+set and 0 otherwise. NDCG divides this by the DCG of a perfect ranking, giving a
+score between 0 and 1. NDCG was chosen because Caffe shows a short list on a
+phone screen, so position matters: a good shop at rank 1 is worth more than the
+same shop at rank 9. It is also the standard ranking metric in the literature,
+which makes results comparable to published work.
+
+Secondary metrics were precision@10, recall@10, hit rate@10 (whether any
+relevant shop appears in the top 10), \textit{catalog coverage} (the share of
+shops appearing in anyone's top 10), list diversity, and the average distance
+of recommended shops. Coverage and distance matter for a hyperlocal app: a
+method can score well by recommending the same few popular shops, or by
+recommending shops too far away to visit.
+
+Cold start was measured by cutting a new user's history to its first $n$ visits
+($n = 0, 1, 3, 5, 10$) while the rest of the population kept full history.
+$\lambda$ was swept over 0.25, 0.5, and 1. A random baseline sets the floor,
+and a most-popular baseline sets the bar a personalized method must beat;
+popularity is notoriously hard to beat on sparse data. Results are the mean and
+standard deviation across five seeds, and a difference counts only if it is
+larger than that spread.
+
+\subsection{User Study Metrics}
+
+The primary outcome is which feed each participant preferred and why, supported
+by coded think-aloud themes. Participants were also asked directly whether
+they valued the ranking or the explanation more. Usability was measured with
+the SUS, a standard 10-item questionnaire scored from 0 to 100, where scores
+above about 68 are considered above average. This design follows McNee et al.'s
+\cite{mcnee2006} argument that accuracy alone is not sufficient, and tests
+Knijnenburg et al.'s \cite{knijnenburg2012} finding that transparency affects
+trust independently of accuracy.
+
+\subsection{Metrics Considered and Not Used}
+
+\textbf{RMSE} (root mean squared error), planned in the proposal, measures how
+closely predicted ratings match actual ratings. Caffe ranks shops from implicit
+feedback and never predicts a star rating, so RMSE does not apply.
+\textbf{AUC and ranking score}, used in the TECoSRA paper, would have allowed
+direct comparison with its published numbers, but those comparisons require the
+paper's datasets, which are outside the coffee domain. \textbf{ResQue}
+\cite{pu2011} is a validated trust instrument designed for repeated
+measurement over weeks; with one session per participant, stated preference
+and think-aloud themes captured trust more directly. The SUS measures usability,
+not trust, so it is reported as a check that interface problems did not drive
+the results, not as a trust measure. A \textbf{Friedman test} across algorithms,
+also planned, was replaced by reporting spread across seeds, since five seeds
+give too few samples for the test to be informative.
+
+% =====================================================================
+\section{Results and Discussion}
+\label{sec:results}
+
+\subsection{Offline Simulation}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Offline NDCG@10 by number of visits $n$ (mean across 5 seeds, 200 synthetic users). Standard deviations were 0.015 or less.}
+\label{tab:offline}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Method} & \textbf{$n=0$} & \textbf{$n=5$} & \textbf{Full} \\
+\midrule
+Random & 0.109 & 0.118 & 0.129 \\
+Most popular & 0.289 & 0.354 & 0.441 \\
+Hybrid (A) & 0.214 & 0.308 & 0.417 \\
+CosRA (B) & 0.117 & 0.389 & 0.510 \\
+TECoSRA, $\lambda{=}0.5$ (C) & 0.309 & 0.395 & 0.512 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:offline} summarizes the offline results. With no visit history,
+TECoSRA scored highest (0.309), ahead of the Hybrid (0.214) and CosRA (0.117).
+CosRA's cold-start score is near random because it has nothing to diffuse,
+while TECoSRA borrows from similar users. With full history, TECoSRA and CosRA
+were nearly identical (0.512 vs.\ 0.510), and $\lambda$ had no measurable effect
+between 0.25 and 1: once a user's own visits exist, they dominate the score,
+and the trust term barely changes the order. The Hybrid had the lowest NDCG@10
+of the three, and the popularity baseline outscored it both at cold start and
+with full history. The Hybrid did, however, recommend closer shops (1.19 miles
+on average, against 1.89 for CosRA) and covered more of the catalog (79\%,
+against 69\%).
+
+These numbers answer the first sub-question with a qualified yes: derived trust
+helps, but only for new users. Two caveats apply. First, the Hybrid's distance
+gate trades ranking accuracy for proximity by design, and the simulated
+relevant sets do not reward proximity as strongly, so the comparison partly
+reflects that design choice. Second, the synthetic users' visits were generated
+from the same hidden preferences that define their relevant sets, which may
+favor methods that learn from visits (CosRA, TECoSRA, popularity) over methods
+that read onboarding answers (the Hybrid). The strength of the popularity
+baseline is consistent with the literature on sparse data, but may also reflect
+how the simulation samples visits.
+
+\subsection{User Study}
+
+In the sessions, preferences ran opposite to the simulation: 8 participants
+preferred the Hybrid, 3 CosRA, 1 TECoSRA, and 6 were mixed.
+% CHECK: the poster's preference chart shows Hybrid 10 / CosRA 2 / TECoSRA 2 /
+% split 3 / none 1. Make the chart and this sentence match.
+When asked directly, 7 of 9 participants slightly valued the explanation over
+the ranking. Participants most often asked for explanations specific to the
+shop (12 of 18), found tags and score breakdowns more useful than the
+explanation sentence (11), and wanted friends' reviews ahead of strangers' (9).
+The mean SUS score was 88.8 (range 72.5--100), well above average, so interface
+problems are unlikely to explain the preferences.
+
+\subsection{Discussion}
+
+The algorithm that ranked best offline was not the one that participants trusted,
+which answers the second sub-question: offline gains did not match user
+preference. Participants preferred the Hybrid, whose explanations named
+concrete shop features that matched what they had said they wanted. This
+answers the third sub-question: for these participants, the explanation
+mattered at least as much as the ranking. The finding is consistent with McNee
+et al. \cite{mcnee2006} and Knijnenburg et al. \cite{knijnenburg2012}: trust
+depended on how specific and checkable an explanation was, not only on ranking
+quality.
+
+Several other explanations for these results should be weighed. Most
+importantly,
+algorithm and explanation style were confounded: the Hybrid had feature-based
+explanations, and the graph arms had network-based ones, so the study cannot
+fully separate a preference for the Hybrid's ranking from a preference for its
+explanations. Participants' own statements point to the explanations, but a
+direct test is future work. Second, a single session tests first impressions,
+not the trust that builds or erodes over repeated use. Third, sessions ran on
+the researcher's phone with the researcher present, which may have encouraged
+positive responses. Fourth, the sample was small and mostly Occidental
+students, so findings are descriptive and should be read as consistent with
+prior work, not as proof of it. Finally, derived trust is behavioral
+similarity, not social connection, and may understate what an explicit friends
+network would add, especially given how strongly participants trusted friends.
+
+% =====================================================================
+\section{Ethical Considerations}
+\label{sec:ethics}
+
+\textbf{Informed consent and data minimization.} All study data was collected
+under IRB-approved informed consent. Participants could withdraw at any time,
+and session notes identify participants by code rather than name. Following
+Nissenbaum \cite{nissenbaum2004}, data collected for coffee recommendation is
+not repurposed, and the app collects location only to rank nearby venues and
+treats it as sensitive personal data. The ACM Code of Ethics \cite{ACM2018}
+provides the professional baseline for these practices.
+
+\textbf{Algorithmic bias and representation.} Obermeyer et al.
+\cite{Obermeyer2019} show how learning systems can produce disparate outcomes
+from data with no explicit demographic variable. A recommender that learns
+from historical ratings risks underrepresenting shops in areas with fewer
+online reviews, and collaborative filtering amplifies that signal
+\cite{ekstrand2018}. Caffe addresses this in three ways: every qualifying
+independent shop is included in the catalog regardless of review count,
+following Burke's \cite{burke2017} multisided fairness principle; the Hybrid's
+Bayesian rating keeps a shop with few reviews from being either buried or
+inflated; and catalog coverage was measured as an explicit outcome. The graph
+methods' lower coverage (69\%, against 79\% for the Hybrid) shows that this
+concern is concrete, not hypothetical. The catalog's own data is also uneven:
+review-inferred attributes were checked by hand in Eagle Rock and Highland Park
+but not yet in Glassell Park and Pasadena, so recommendations there rest on
+less verified data.
+
+\textbf{Neighborhood change.} Highland Park and Eagle Rock have changed
+significantly in recent years, and the coffee shops that dominate online
+reviews are not always the long-standing businesses that serve the existing
+community. A recommender that learns from reviews and rewards ``aesthetic''
+tags could steer foot traffic toward newer shops and away from older ones,
+contributing to local inequity. Including every independent shop and measuring
+coverage are partial answers; a fuller answer would involve the communities
+themselves, as design justice argues \cite{CostanzaChock2020}.
+
+\textbf{Filter bubbles.} Nguyen et al. \cite{nguyen2014} show that recommender
+use narrows consumption diversity over time. This project measured list
+diversity and coverage offline; a mechanism that periodically surfaces venues
+outside a user's usual preferences remains future work.
+
+\textbf{Persuasion and autonomy.} Recommendation systems are persuasive by
+construction \cite{fogg2002}: they shape which options users see as available.
+Klassen et al. \cite{Klassen2024} and Costanza-Chock \cite{CostanzaChock2020}
+argue that systems designed without affected communities tend to encode
+existing power structures. A senior project cannot carry out full
+participatory design, but the think-aloud sessions were designed to surface
+whose preferences the system served well and whose it did not. Every
+recommendation is accompanied by an explanation of what drove it, so that users
+can accept or reject suggestions with understanding rather than deference.
+Finally, an app is not the only answer to discovering local shops; word of
+mouth already works well, and Caffe is meant to complement it, not replace it.
+
+% =====================================================================
+\section{Timeline}
+\label{sec:timeline}
+
+\begin{table}[t]
+\centering
+\caption{Project timeline.}
+\label{tab:timeline}
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{5.1cm}@{}}
+\toprule
+\textbf{Period} & \textbf{Milestones} \\
+\midrule
+Spring 2026 & Mini-project: survey, Figma prototype, 11 interviews, PRD; proposal. \\
+\addlinespace
+Summer 2026 & Build spec; mobile app, API, and database; content-based scoring and cold-start handoff; explanation layer. \\
+\addlinespace
+Sept 2026 & Shop collection from Google Places and Yelp; annotation coding; CosRA and TECoSRA implemented and unit-tested; dataset decisions; IRB submission. \\
+\addlinespace
+Oct 2026 & 115-shop catalog; synthetic users and simulation harness; offline evaluation; onboarding revision; first user sessions. \\
+\addlinespace
+Nov 2026 & Remaining sessions; SUS and theme analysis; poster; paper. \\
+\bottomrule
+\end{tabular}
+\end{table}
+% CHECK: confirm the Spring/Summer entries and the IRB submission month.
+
+Table~\ref{tab:timeline} shows the project timeline. Coming into the project, I
+had experience with data structures, algorithms, and programming from
+coursework, and user research experience from the mini-project and a user
+research internship. I had to learn React Native and Expo, Express and
+PostgreSQL, graph-based recommendation methods well enough to implement them
+from their equations, offline evaluation methods such as NDCG and cold-start
+slicing, and the IRB process for human-subjects research.
+% CHECK: edit the "coming into the project" sentence to match your background.
+
+% =====================================================================
+\section{Conclusion and Future Work}
+
+Caffe addressed a practical gap in hyperlocal coffee discovery while
+contributing to a broader question: how do recommendation approaches shape
+user trust? Offline, adding trust from similar users helped most for brand-new
+users. With real participants, the most accurate algorithm was not the most
+trusted; participants preferred the Hybrid because its explanations reflected
+what they cared about. In a small hyperlocal setting, explanation should be
+designed as part of the recommender, not added at the end.
+
+Future work follows directly from these results: pairing TECoSRA's rankings
+with Hybrid-style feature explanations to separate the effect of the ranking
+from the effect of the explanation; a per-user trust weight $\lambda$ that rises
+when a user acts on borrowed picks and falls when they dismiss them; a friends
+feature that would give TECoSRA real social trust links; a longitudinal study
+using ResQue \cite{pu2011}; and hand-checking the Glassell Park and Pasadena
+data before expanding to more neighborhoods.
+
+\printbibliography
+
+% =====================================================================
+\appendix
+\clearpage
+\onecolumn
+\raggedright
+
+\section{Replication Instructions}
+\label{app:replication}
+
+The code is at \url{https://github.com/karenpal27/caffe}.
+% CHECK: the repo is private; make it public (or give access) before submission.
+
+\subsection{Requirements}
+
+\begin{itemize}
+\item macOS (needed for the iOS Simulator; the server and simulation also run on Linux)
+\item Node.js and npm (tested with npm 11) % CHECK: add the exact Node version (run: node --version)
+\item PostgreSQL 16 (installed with Homebrew: \texttt{brew install postgresql@16})
+\item Python 3 with \texttt{matplotlib} (\texttt{pip3 install matplotlib}), for the simulation and charts
+\item Xcode with an iOS Simulator runtime (Xcode $\rightarrow$ Settings $\rightarrow$ Components), or the Expo Go app on a phone
+\item Key package versions: Expo SDK 57, React Native 0.86, React 19.2, Express 4, TypeScript 5 (server)
+\end{itemize}
+
+\subsection{Reproducing the Offline Results}
+
+The simulation needs no database and no app. From the repository root:
+
+\begin{lstlisting}[language=bash]
+cd server
+npm install
+npm run sim        # generate visits, evaluate all strategies, draw charts
+open ../data/mock_users/out/results/latest/dashboard.html
+\end{lstlisting}
+
+\texttt{npm run sim} runs \texttt{data/mock\_users/simulate.py} (five seeds,
+eight simulated weeks), then \texttt{server/scripts/sim-eval.ts}, which writes
+\texttt{sim\_report.md} and \texttt{sim\_results.json} to
+\texttt{data/mock\_users/out/results/}. The synthetic users themselves can be
+regenerated with:
+
+\begin{lstlisting}[language=bash]
+cd data/mock_users
+python3 generate_users.py --n 200 --seed 42 --config persona_config.json --out out/
+\end{lstlisting}
+
+The same seed and configuration produce byte-identical files. To run the unit
+tests: \texttt{cd server \&\& npm test}.
+
+\subsection{Running the App}
+
+\begin{enumerate}
+\item Start PostgreSQL: \texttt{brew services start postgresql@16}, then create the database: \texttt{createdb caffe}.
+\item Configure the server: \texttt{cd server \&\& cp .env.example .env}, and set \texttt{DATABASE\_URL} and the two JWT secrets (generate each with \texttt{openssl rand -hex 32}).
+\item In one terminal: \texttt{cd server \&\& npm install \&\& npm run dev}. This runs database migrations and starts the API on port 3000. Load the catalog once with \texttt{npm run seed}.
+\item In a second terminal, run the app in the iOS Simulator:
+\begin{lstlisting}[language=bash]
+cd mobile
+npm install
+EXPO_PUBLIC_API_URL=http://localhost:3000 npx expo run:ios
+\end{lstlisting}
+The first build takes 5--15 minutes. To run on a phone with Expo Go instead, use \texttt{npm run device} and scan the QR code; the phone and computer must be on the same network.
+\end{enumerate}
+
+\section{Code Overview}
+\label{app:code}
+
+Figure~\ref{fig:architecture} shows the main components and the data that
+passes between them. The repository has four top-level parts:
+
+\begin{itemize}
+\item \texttt{mobile/}: the React Native (Expo) app. Screens live in \texttt{src/screens} (onboarding, feed, map, shop detail, review, saved), and \texttt{src/api} wraps calls to the server.
+\item \texttt{server/}: the Express API in TypeScript. \texttt{src/routes} defines the HTTP endpoints (auth, preferences, recommendations, interactions, reviews, shops). \texttt{src/recommender} holds the algorithms: \texttt{contentBased.ts}, \texttt{collaborative.ts}, and \texttt{scoring.ts} for the Hybrid; \texttt{cosra.ts} for CosRA and TECoSRA; \texttt{liveTrust.ts} to serve the graph arms in the app; and \texttt{explain.ts} for explanations. \texttt{src/eval} holds the evaluation harness (metrics, protocol, baselines, derived trust). Database migrations are in \texttt{src/db/migrations}.
+\item \texttt{data/}: offline Python pipelines. \texttt{data/shops} collects, merges, and cleans the catalog into \texttt{clean/shops\_model\_all.csv}; \texttt{data/mock\_users} generates synthetic users and simulates their visits.
+\item \texttt{tests/}: Vitest unit tests for the recommender, evaluation, and seeding code.
+\end{itemize}
+
+The recommender functions are \textit{pure}: they take the user's preferences,
+the shop list, and the interaction log as arguments and return a ranked list,
+with no database or network access. The same code therefore runs in the live
+app (where routes fetch data and pass it in) and in the offline harness (where
+the simulation supplies it). To add a new algorithm, implement the
+\texttt{Strategy} interface in \texttt{src/recommender/strategies.ts}; it can
+then be evaluated offline with \texttt{npm run eval:sim} and served as a test
+arm in the app. The design rationale and build rules are documented in
+\texttt{AGENTS.md}.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{architecture.pdf}
+\caption{Caffe's architecture. The live app (top two rows) and the offline evaluation (bottom row) share the same recommender code and the same shop catalog.}
+\label{fig:architecture}
+\end{figure}
+
+\end{document}

@@ -1,0 +1,32 @@
+\documentclass[border=4pt]{standalone}
+\usepackage{times}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\begin{document}
+\begin{tikzpicture}[
+    box/.style={draw, rounded corners, align=center, minimum width=3.0cm, minimum height=1.1cm, font=\small},
+    arr/.style={-{Stealth}, thick},
+    lab/.style={font=\footnotesize, align=center}
+]
+\node[box] (places) {Google Places,\\ Yelp};
+\node[box, right=1.6cm of places] (pipe) {Shop pipeline\\ \texttt{data/shops}};
+\node[box, right=1.6cm of pipe] (csv) {Catalog\\ \texttt{shops\_model\_all.csv}};
+\node[box, below=1.5cm of csv] (db) {PostgreSQL\\ shops, users,\\ interactions};
+\node[box, left=1.6cm of db] (api) {Express API\\ + Recommender\\ (A, B, C)};
+\node[box, left=1.6cm of api] (app) {Mobile app\\ (Expo)};
+\node[box, below=1.5cm of db] (sim) {Simulation\\ \texttt{data/mock\_users}};
+\node[box, below=1.5cm of api] (eval) {Eval harness\\ \texttt{sim-eval.ts}};
+\node[box, below=1.5cm of app] (report) {Report and\\ charts};
+
+\draw[arr] (places) -- node[above, lab]{raw data} (pipe);
+\draw[arr] (pipe) -- node[above, lab]{clean CSV} (csv);
+\draw[arr] (csv) -- node[left, lab]{seed} (db);
+\draw[arr] (db) -- node[above, lab]{rows} (api);
+\draw[arr] (app.20) -- node[above, lab]{prefs, taps, saves} (api.160);
+\draw[arr] (api.200) -- node[below, lab]{ranked list + reasons} (app.340);
+\draw[arr] (csv.east) -- ++(0.6,0) |- node[right, lab, pos=0.25]{catalog} (sim.east);
+\draw[arr] (sim) -- node[above, lab]{visit logs\\ (JSON)} (eval);
+\draw[arr] (api) -- node[right, lab]{same algorithms} (eval);
+\draw[arr] (eval) -- node[above, lab]{metrics} (report);
+\end{tikzpicture}
+\end{document}
